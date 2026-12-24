@@ -4,6 +4,7 @@ import mondaySdk from "monday-sdk-js";
 import { WebClient } from "@slack/web-api";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import nodemailer from "nodemailer";
+import { buildAlert, isRoutineUpdate, matchRule } from "./alerts.js";
 
 dotenv.config();
 
@@ -16,8 +17,6 @@ const {
   GEMINI_API_KEY,
   DEBUG: DEBUG_RAW = "false",
   ALWAYS_ALERT: ALWAYS_ALERT_RAW = "false",
-  RACHEL_USER_ID = "D08MAQ61878",
-  HARITHA_USER_ID = "D08HQ5GQCAW",
   HUBSPOT_API_KEY,
   HUBSPOT_BCC_ADDRESS,
   SMTP_HOST,
@@ -130,6 +129,17 @@ async function testMondayConnection() {
 // Test connection after a delay to ensure everything is initialized
 setTimeout(testMondayConnection, 2000);
 
+// Check the Slack login on startup, without posting anything
+async function testSlackConnection() {
+  try {
+    const auth = await slack.auth.test();
+    console.log("✅ Slack authenticated as:", auth.user);
+  } catch (error) {
+    console.error("❌ Slack connection failed:", error.data?.error || error.message);
+  }
+}
+setTimeout(testSlackConnection, 2500);
+
 const slack = new WebClient(SLACK_BOT_TOKEN);
 const genAI = GEMINI_API_KEY ? new GoogleGenerativeAI(GEMINI_API_KEY) : null;
 
@@ -148,11 +158,6 @@ const AMBIGUOUS_STATUSES = {
   "in transit": { hours: 72 }, // 3 days for in transit
   "shipment information received": { hours: 48 },
   "electronic information received": { hours: 24 },
-};
-
-const LOGISTICS_COORDINATORS = {
-  RACHEL_CHINA: `<@${RACHEL_USER_ID}>`,
-  HARITHA_INDIA: `<@${HARITHA_USER_ID}>`,
 };
 
 const CUSTOMER_NOTIFICATION_PATTERNS = {
@@ -198,18 +203,12 @@ function detectCarrier(updateText) {
   return "unknown";
 }
 
-function getLogisticsCoordinator(route, carrier, boardId) {
-  const boardIdStr = String(boardId);
-  
-  // Board-specific coordinators
-  if (boardIdStr === BOARDS.CHINA) return LOGISTICS_COORDINATORS.RACHEL_CHINA;
-  if (boardIdStr === BOARDS.INDIA) return LOGISTICS_COORDINATORS.HARITHA_INDIA;
-  
-  // Fallback to route/carrier logic
-  if (route && route.toUpperCase().includes("INDIA")) return LOGISTICS_COORDINATORS.HARITHA_INDIA;
-  if (route && route.toUpperCase().includes("CHINA")) return LOGISTICS_COORDINATORS.RACHEL_CHINA;
-  if (carrier === "UPS") return LOGISTICS_COORDINATORS.HARITHA_INDIA;
-  return LOGISTICS_COORDINATORS.RACHEL_CHINA;
+// Main board items have no board-specific team, so fall back to the carrier (UPS ships from India).
+function isIndiaShipment(boardId, carrier) {
+  const id = String(boardId);
+  if (id === BOARDS.INDIA) return true;
+  if (id === BOARDS.CHINA) return false;
+  return carrier === "UPS";
 }
 
 function extractTrackingNumber(text) {
@@ -453,24 +452,30 @@ Geomiq Support`,
 }
 
 function createSlackMessage(issue, itemDetails, updateText, location, boardId) {
-  const poNumber = itemDetails.poNumber;
-  const coordinator = getLogisticsCoordinator(issue.route, issue.carrier, boardId);
-  const carrierEmoji = issue.carrier === "UPS" ? "📦" : issue.carrier === "DHL" ? "🚚" : issue.carrier === "FedEx" ? "✈️" : "📫";
-  const aiEmoji = issue.aiAnalysis ? "🤖" : "🔍";
-  const boardName = getBoardName(boardId);
-  const mainMessage = `${poNumber} is ${issue.type} from ${location}. Please review.`;
-  const detailsBlock = `${carrierEmoji} Item: ${poNumber}\n📋 Board: ${boardName}\n📝 Latest Update: ${updateText}\n📍 Current Location: ${location}\n🔍 Issue Type: ${issue.type}\n⚡ Severity: ${issue.severity}\n🚛 Carrier: ${issue.carrier}\n${aiEmoji} Analysis: ${issue.reason}`;
-  return {
-    text: `${coordinator} ${mainMessage}`,
-    blocks: [
-      { type: "section", text: { type: "mrkdwn", text: `${coordinator} ${mainMessage}` } },
-      { type: "section", text: { type: "mrkdwn", text: detailsBlock } },
-      { type: "divider" },
-    ],
-  };
+  const columns = itemDetails.columnMap;
+  const tracking = columns[getTrackingColumnId(boardId)] || "";
+  const duplicateColumnId = getDuplicateTrackingColumnId(boardId);
+  return buildAlert({
+    issue,
+    poNumber: itemDetails.poNumber,
+    itemId: itemDetails.id,
+    boardId,
+    boardName: getBoardName(boardId),
+    isIndia: isIndiaShipment(boardId, detectCarrier(updateText)),
+    updateText,
+    location,
+    company: columns["text3"],
+    dueDate: columns["due_date"],
+    tracking,
+    trackingNumber: (duplicateColumnId && columns[duplicateColumnId]) || extractTrackingNumber(tracking),
+  });
 }
 
 function checkAmbiguousStatus(itemId, updateText) {
+  if (isRoutineUpdate(updateText)) {
+    ambiguousStatusHistory.delete(itemId);
+    return null;
+  }
   const now = Date.now();
   const lowerText = (updateText || "").toLowerCase();
   let ambiguousStatus = null;
@@ -518,7 +523,7 @@ async function analyzeIssueWithGemini(updateText, carrier, location) {
   }
 
   try {
-    const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+    const model = genAI.getGenerativeModel({ model: "gemini-3.5-flash-lite" });
     
     const prompt = `Analyze this shipping/logistics update and determine if it indicates a problem that requires human attention.
 
@@ -531,9 +536,15 @@ Respond with JSON only:
   "hasIssue": boolean,
   "issueType": "customs_hold" | "delivery_failure" | "exception" | "delay" | "damage" | "lost" | "address_issue" | "none",
   "severity": "low" | "medium" | "high",
-  "reason": "brief explanation",
+  "title": "short plain title, max 6 words",
+  "reason": "why it is held or delayed, one plain sentence",
+  "needed": ["up to 3 short steps that would release it"],
+  "owner": "who has to act",
+  "isCustoms": boolean,
   "requiresAction": boolean
 }
+
+Use only what the update says. If it gives no reason, set "reason" to "The carrier has not given a reason." and make the first step in "needed" to call the carrier for it. Never guess a cause.
 
 Consider these as NORMAL (NOT issues):
 - "shipment information received/sent"
@@ -563,9 +574,14 @@ Normal tracking updates are NOT issues.`;
       
       if (analysis.hasIssue && analysis.requiresAction) {
         return {
-          type: analysis.issueType.replace('_', ' '),
+          type: String(analysis.issueType || "issue").replace(/_/g, " "),
+          title: analysis.title,
+          why: analysis.reason,
+          needed: Array.isArray(analysis.needed) ? analysis.needed.slice(0, 3) : [],
+          owner: analysis.owner,
+          customs: Boolean(analysis.isCustoms) || analysis.issueType === "customs_hold",
           severity: analysis.severity,
-          reason: `AI Analysis: ${analysis.reason}`,
+          reason: analysis.reason,
           carrier,
           route: carrier === "UPS" ? "India-UK" : "China-UK",
           aiAnalysis: true
@@ -659,6 +675,9 @@ async function analyzeIssueBasic(updateText) {
 
 // Update the main analyzeIssue function
 async function analyzeIssue(updateText, location = null) {
+  const issue = matchRule(updateText);
+  if (issue) return { ...issue, carrier: detectCarrier(updateText) };
+  if (isRoutineUpdate(updateText)) return null;
   return await analyzeIssueWithGemini(updateText, detectCarrier(updateText), location);
 }
 
@@ -740,6 +759,8 @@ app.post("/monday-webhook", async (req, res) => {
       console.log("❌ Not from tracking column, continuing with normal processing");
     }
 
+    // TrackMy writes the location just after the update text, so give it a moment.
+    await new Promise((resolve) => setTimeout(resolve, 3000));
     const itemDetails = await getItemDetails(itemId);
     if (!itemDetails) return res.status(200).end();
 
@@ -749,7 +770,9 @@ app.post("/monday-webhook", async (req, res) => {
       const slackMessage = createSlackMessage(ambiguousIssue, itemDetails, updateText, location, event.boardId);
       try {
         await slack.chat.postMessage({ channel: SLACK_CHANNEL_ID, ...slackMessage });
-      } catch (_) {}
+      } catch (error) {
+        console.error("❌ Slack alert failed:", error.data?.error || error.message);
+      }
       return res.status(200).end();
     }
 
