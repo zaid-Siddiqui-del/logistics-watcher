@@ -109,6 +109,7 @@ app.use(express.json({ type: "*/*" }));
 
 const monday = mondaySdk();
 monday.setToken(MONDAY_TOKEN);
+monday.setApiVersion("2026-10");
 
 // Test Monday.com connection on startup
 async function testMondayConnection() {
