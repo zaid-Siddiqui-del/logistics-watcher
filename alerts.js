@@ -5,7 +5,7 @@
 export const PEOPLE = {
   CHINA: ["U0BA49GKPAB"], // Grace Yang
   INDIA: ["U0CTL6QUKEG", "U09LNBLG10B"], // Lakshmi Priya, Selvaraj S
-  IMPORT_CUSTOMS: ["U04RHL14HRB"], // Ricardo Vieira
+  ALL_ALERTS: ["U04RHL14HRB"], // Ricardo Vieira
 };
 
 const PAPERWORK = "Commercial invoice (value, currency, HS code, country of origin, clear description of the parts)";
@@ -148,16 +148,15 @@ export function isInwardCustoms(issue, location) {
   return Boolean(issue.inward) || !isOriginLocation(location);
 }
 
-export function whoToTag(issue, location, isIndia) {
-  const ids = [...(isIndia ? PEOPLE.INDIA : PEOPLE.CHINA)];
-  if (isInwardCustoms(issue, location)) ids.push(...PEOPLE.IMPORT_CUSTOMS);
+export function whoToTag(isIndia) {
+  const ids = [...(isIndia ? PEOPLE.INDIA : PEOPLE.CHINA), ...PEOPLE.ALL_ALERTS];
   return ids.map((id) => `<@${id}>`).join(" ");
 }
 
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 export function buildAlert({ issue, poNumber, itemId, boardId, boardName, isIndia, updateText, location, company, dueDate, tracking, trackingNumber }) {
-  const tags = whoToTag(issue, location, isIndia);
+  const tags = whoToTag(isIndia);
   const title = issue.title || String(issue.type || "Shipment issue").replace(/_/g, " ");
   const icon = issue.customs ? "🛃" : "⚠️";
   const stage = issue.customs ? (isInwardCustoms(issue, location) ? "Import customs" : "Export customs") : null;
