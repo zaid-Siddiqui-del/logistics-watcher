@@ -2,7 +2,6 @@ import express from "express";
 import dotenv from "dotenv";
 import mondaySdk from "monday-sdk-js";
 import { WebClient } from "@slack/web-api";
-import { GoogleGenerativeAI } from "@google/generative-ai";
 import nodemailer from "nodemailer";
 import { buildAlert, isRoutineUpdate, matchRule } from "./alerts.js";
 
@@ -14,7 +13,7 @@ const {
   MONDAY_BOARD_ID,
   SLACK_BOT_TOKEN,
   SLACK_CHANNEL_ID,
-  GEMINI_API_KEY,
+  ANTHROPIC_API_KEY,
   DEBUG: DEBUG_RAW = "false",
   ALWAYS_ALERT: ALWAYS_ALERT_RAW = "false",
   HUBSPOT_API_KEY,
@@ -140,8 +139,27 @@ async function testSlackConnection() {
 }
 setTimeout(testSlackConnection, 2500);
 
+// Check the Claude API key on startup. Looking up a model uses no tokens.
+async function testClaudeConnection() {
+  if (!ANTHROPIC_API_KEY) {
+    console.log("⚠️ ANTHROPIC_API_KEY not set - unusual updates will use keyword checks only");
+    return;
+  }
+  try {
+    const response = await fetch(`https://api.anthropic.com/v1/models/${CLAUDE_MODEL}`, {
+      headers: { "x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    console.log("✅ Claude connected:", CLAUDE_MODEL);
+  } catch (error) {
+    console.error("❌ Claude connection failed:", error.message);
+  }
+}
+setTimeout(testClaudeConnection, 3000);
+
 const slack = new WebClient(SLACK_BOT_TOKEN);
-const genAI = GEMINI_API_KEY ? new GoogleGenerativeAI(GEMINI_API_KEY) : null;
+const CLAUDE_MODEL = "claude-haiku-5-5";
 
 const ambiguousStatusHistory = new Map();
 
@@ -516,15 +534,33 @@ function checkAmbiguousStatus(itemId, updateText) {
   return null;
 }
 
-async function analyzeIssueWithGemini(updateText, carrier, location) {
-  if (!genAI) {
-    console.log("⚠️ Gemini API not configured, using basic analysis");
+async function askClaude(prompt) {
+  const response = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: CLAUDE_MODEL,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: prompt }],
+    }),
+    signal: AbortSignal.timeout(20000),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(`${response.status} ${data.error?.message || "request failed"}`);
+  return data.content.filter((block) => block.type === "text").map((block) => block.text).join("");
+}
+
+async function analyzeIssueWithClaude(updateText, carrier, location) {
+  if (!ANTHROPIC_API_KEY) {
+    console.log("⚠️ ANTHROPIC_API_KEY not set, using basic analysis");
     return await analyzeIssueBasic(updateText);
   }
 
   try {
-    const model = genAI.getGenerativeModel({ model: "gemini-3.5-flash-lite" });
-    
     const prompt = `Analyze this shipping/logistics update and determine if it indicates a problem that requires human attention.
 
 UPDATE: "${updateText}"
@@ -564,13 +600,11 @@ Consider these as ISSUES requiring action:
 
 Normal tracking updates are NOT issues.`;
 
-    const result = await model.generateContent(prompt);
-    const response = await result.response;
-    const text = response.text();
-    
+    const text = await askClaude(prompt);
+
     // Try to parse JSON response
     try {
-      const analysis = JSON.parse(text.replace(/```json\n?|```\n?/g, ''));
+      const analysis = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
       
       if (analysis.hasIssue && analysis.requiresAction) {
         return {
@@ -588,16 +622,16 @@ Normal tracking updates are NOT issues.`;
         };
       }
       
-      console.log(`🤖 Gemini: No issue detected - ${analysis.reason}`);
+      console.log(`🤖 Claude: No issue detected - ${analysis.reason}`);
       return null;
       
     } catch (parseError) {
-      console.error("Failed to parse Gemini response:", text);
+      console.error("Failed to parse Claude response:", text);
       return await analyzeIssueBasic(updateText);
     }
     
   } catch (error) {
-    console.error("Gemini API error:", error);
+    console.error("Claude API error:", error.message);
     return await analyzeIssueBasic(updateText);
   }
 }
@@ -678,7 +712,7 @@ async function analyzeIssue(updateText, location = null) {
   const issue = matchRule(updateText);
   if (issue) return { ...issue, carrier: detectCarrier(updateText) };
   if (isRoutineUpdate(updateText)) return null;
-  return await analyzeIssueWithGemini(updateText, detectCarrier(updateText), location);
+  return await analyzeIssueWithClaude(updateText, detectCarrier(updateText), location);
 }
 
 app.post("/monday-webhook", async (req, res) => {
@@ -831,28 +865,6 @@ app.get("/test-monday-auth", async (req, res) => {
         user: response.data.me
       });
     }
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
-  }
-});
-
-app.get("/test-gemini/:text", async (req, res) => {
-  try {
-    const text = decodeURIComponent(req.params.text);
-    console.log(`🧪 Testing Gemini analysis on: "${text}"`);
-    
-    const issue = await analyzeIssueWithGemini(text, "DHL", "LONDON-UK");
-    
-    res.json({
-      success: true,
-      input: text,
-      analysis: issue,
-      geminiAvailable: !!genAI
-    });
-    
   } catch (error) {
     res.status(500).json({
       success: false,
