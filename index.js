@@ -46,7 +46,7 @@ const TRACKING_COLUMN_IDS = {
 // Board-specific column IDs for duplicate tracking (tracking numbers only)
 const DUP_TRACKING_COLUMN_IDS = {
   [BOARDS.CHINA]: "text_mkvyqp0a", // Only China board has this column
-  // Other boards don't have duplicate tracking columns yet
+  [BOARDS.INDIA]: "text_mmabt4qj"
 };
 
 // Board-specific column IDs for location tracking
@@ -222,7 +222,7 @@ function extractTrackingNumber(text) {
     if (dhlMatch) return dhlMatch[1];
     
     // UPS tracking URL patterns
-    const upsMatch = text.match(/tracknum=([A-Z0-9]+)/i) || 
+    const upsMatch = text.match(/tracknums?=([A-Z0-9]+)/i) || 
                      text.match(/TrackingNumber=([A-Z0-9]+)/i);
     if (upsMatch) return upsMatch[1];
     
@@ -717,7 +717,7 @@ app.post("/monday-webhook", async (req, res) => {
       console.log("🔍 Original text:", updateText);
       console.log("🔍 Are they different?", trackingNumber !== updateText.trim());
       
-      if (trackingNumber && trackingNumber !== updateText.trim()) {
+      if (trackingNumber && (trackingNumber !== updateText.trim() || getDuplicateTrackingColumnId(event.boardId))) {
         console.log(`🔍 Extracted tracking number: ${trackingNumber} from URL in Customer Tracking column`);
         console.log(`📍 Original URL will remain in Customer Tracking column: ${trackingColumnId}`);
         console.log(`📍 Tracking number will be added to Duplicate Tracking column`);
