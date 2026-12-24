@@ -7,7 +7,6 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "@google/generative-ai": "^0.24.1",
     "@slack/web-api": "^7.9.3",
     "dotenv": "^17.2.1",
     "express": "^5.1.0",
