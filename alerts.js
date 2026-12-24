@@ -103,6 +103,27 @@ const RULES = [
     needed: ["Call the carrier for the hold reason and what will release it"],
     owner: "Carrier to give the reason, chased by our team",
   },
+  {
+    match: /(suite|apartment|street|unit|house) number|address[^.]*(missing|incorrect|insufficient|incomplete|invalid)|(incorrect|insufficient|incomplete|invalid) address/i,
+    title: "Address problem", customs: false, severity: "high",
+    why: "The delivery address is missing something or is incorrect.",
+    needed: ["Get the full correct address from the customer", "Send it to the carrier with the tracking number"],
+    owner: "Customer, chased by our team",
+  },
+  {
+    match: /delivery attempt|premises closed|no response at consignee|(recipient|consignee|receiver)[^.]*(unavailable|not available)|unable to deliver/i,
+    title: "Delivery attempt failed", customs: false, severity: "high",
+    why: "The carrier tried to deliver but could not hand the parcel over.",
+    needed: ["Confirm with the customer when someone can receive it", "Rebook the delivery with the carrier"],
+    owner: "Customer and our team",
+  },
+  {
+    match: /delayed|caused a delay|cancell?ation|mechanical failure|severe weather|missed (flight|connection)/i,
+    title: "Carrier delay", customs: false, severity: "medium",
+    why: "The carrier reports a transport delay. See its update below.",
+    needed: ["Nothing to release it", "Tell the customer if the due date is at risk"],
+    owner: "Carrier",
+  },
 ];
 
 export function isRoutineUpdate(text) {
